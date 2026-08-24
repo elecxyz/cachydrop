@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Root-owned, closed-command helper for the dedicated CachyDrop USB radio.
+set -euo pipefail
+
+RUNDIR=/run/cachydrop
+MON=mon0
+ACTIVE_MON=mon1
+AWDL=awdl0
+OWL=/usr/local/libexec/cachydrop/owl
+CHAN=6
+FREQ=2437
+REG_FILE=/etc/cachydrop/regdomain
+REG=00
+
+if [ -r "$REG_FILE" ]; then
+  IFS= read -r REG < "$REG_FILE" || true
+fi
+REG=${REG^^}
+[[ "$REG" == 00 || "$REG" =~ ^[A-Z]{2}$ ]] || {
+  echo "cachydrop-radio: invalid regulatory domain in $REG_FILE" >&2
+  exit 1
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "cachydrop-radio: root required" >&2; exit 1; }
+install -d -m 0755 "$RUNDIR"
+exec 9>"$RUNDIR/radio.lock"
+flock 9
+
+usage() {
+  echo "usage: cachydrop-radio {up|owl-start|down|status} INTERFACE" >&2
+  exit 2
+}
+
+valid_name() {
+  [[ "${1:-}" =~ ^[a-zA-Z0-9_.:-]+$ ]]
+}
+
+usb_ids() {
+  local node
+  node=$(readlink -f "/sys/class/net/$1/device") || return 1
+  while [[ "$node" == /sys/* ]]; do
+    if [ -r "$node/idVendor" ] && [ -r "$node/idProduct" ]; then
+      printf '%s:%s\n' "$(<"$node/idVendor")" "$(<"$node/idProduct")"
+      return 0
+    fi
+    node=$(dirname "$node")
+  done
+  return 1
+}
+
+validate_iface() {
+  local iface=$1 driver ids iftype
+  valid_name "$iface" || { echo "cachydrop-radio: invalid interface name" >&2; exit 1; }
+  [ -d "/sys/class/net/$iface" ] || { echo "cachydrop-radio: $iface is absent" >&2; exit 1; }
+  driver=$(basename "$(readlink -f "/sys/class/net/$iface/device/driver")")
+  ids=$(usb_ids "$iface" || true)
+  iftype=$(iw dev "$iface" info 2>/dev/null | awk '/^[[:space:]]*type /{print $2; exit}')
+  [ "$driver" = mt7601u ] && [ "$ids" = 148f:7601 ] && [ "$iftype" = managed ] || {
+    echo "cachydrop-radio: $iface is not the managed CachyDrop MT7601U (driver=$driver usb=${ids:-unknown} type=${iftype:-unknown})" >&2
+    exit 1
+  }
+}
+
+stop_owl() {
+  local pid=""
+  if [ -r "$RUNDIR/owl.pid" ]; then pid=$(<"$RUNDIR/owl.pid"); fi
+  if [[ "$pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ]; then
+    case "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" in
+      "$OWL") kill -TERM "$pid" 2>/dev/null || true ;;
+    esac
+    for _ in $(seq 1 20); do [ -d "/proc/$pid" ] || break; sleep 0.1; done
+    [ -d "/proc/$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$RUNDIR/owl.pid"
+}
+
+restore_radio() {
+  local iface=${1:-}
+  [ -n "$iface" ] || iface=$(<"$RUNDIR/interface" 2>/dev/null || true)
+  stop_owl
+  ip link set "$AWDL" down 2>/dev/null || true
+  ip link delete "$AWDL" 2>/dev/null || true
+  ip link set "$ACTIVE_MON" down 2>/dev/null || true
+  iw dev "$ACTIVE_MON" del 2>/dev/null || true
+  ip link set "$MON" down 2>/dev/null || true
+  iw dev "$MON" del 2>/dev/null || true
+  if [ -n "$iface" ] && [ -d "/sys/class/net/$iface" ]; then
+    ip link set "$iface" down 2>/dev/null || true
+    iw dev "$iface" set type managed 2>/dev/null || true
+    ip link set "$iface" up 2>/dev/null || true
+    nmcli device set "$iface" managed yes 2>/dev/null || true
+  fi
+  if [ -e "$RUNDIR/avahi.was-active" ]; then
+    systemctl start avahi-daemon.service 2>/dev/null || true
+    rm -f "$RUNDIR/avahi.was-active"
+  fi
+  rm -f "$RUNDIR/interface" "$RUNDIR/phy"
+}
+
+cmd=${1:-}
+iface=${2:-}
+case "$cmd" in
+  up)
+    [ "$#" -eq 2 ] || usage
+    validate_iface "$iface"
+    phy=$(basename "$(readlink -f "/sys/class/net/$iface/phy80211")")
+    restore_radio "$iface"
+    printf '%s\n' "$iface" > "$RUNDIR/interface"
+    printf '%s\n' "$phy" > "$RUNDIR/phy"
+    if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+      : > "$RUNDIR/avahi.was-active"
+      systemctl stop avahi-daemon.service
+    fi
+    nmcli device disconnect "$iface" >/dev/null 2>&1 || true
+    nmcli device set "$iface" managed no
+    iw reg set "$REG"
+    ip link set "$iface" down
+    iw dev "$ACTIVE_MON" del 2>/dev/null || true
+    iw dev "$MON" del 2>/dev/null || true
+    iw phy "$phy" interface add "$MON" type monitor
+    ip link set "$MON" up
+    iw dev "$MON" set freq "$FREQ"
+    iw phy "$phy" interface add "$ACTIVE_MON" type monitor flags active
+    ip link set "$ACTIVE_MON" up
+    printf '{"interface":"%s","phy":"%s","channel":%d,"regulatory_domain":"%s","active_monitor":true}\n' \
+      "$iface" "$phy" "$CHAN" "$REG"
+    ;;
+
+  owl-start)
+    [ "$#" -eq 2 ] || usage
+    validate_iface "$iface"
+    [ -x "$OWL" ] || { echo "cachydrop-radio: installed OWL missing" >&2; exit 1; }
+    [ "$(stat -c %U "$OWL")" = root ] || { echo "cachydrop-radio: OWL is not root-owned" >&2; exit 1; }
+    [ -d "/sys/class/net/$ACTIVE_MON" ] || { echo "cachydrop-radio: active monitor is absent" >&2; exit 1; }
+    stop_owl
+    : > "$RUNDIR/owl.log"
+    # Do not let the long-lived OWL child inherit fd 9. If it holds the flock,
+    # the `down` command that must stop OWL can never acquire that same lock.
+    setsid stdbuf -oL "$OWL" -i "$ACTIVE_MON" -c "$CHAN" -N -S intersect -vv \
+      >> "$RUNDIR/owl.log" 2>&1 9>&- &
+    pid=$!
+    printf '%s\n' "$pid" > "$RUNDIR/owl.pid"
+    for _ in $(seq 1 100); do
+      ip link show "$AWDL" >/dev/null 2>&1 && break
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    ip link show "$AWDL" >/dev/null 2>&1 || {
+      echo "cachydrop-radio: OWL failed to create awdl0" >&2
+      tail -20 "$RUNDIR/owl.log" >&2 || true
+      exit 1
+    }
+    ip link set "$AWDL" up
+    echo '{"awdl0":true,"strategy":"intersect","channel":6}'
+    ;;
+
+  down)
+    [ "$#" -le 2 ] || usage
+    if [ -n "$iface" ] && [ -d "/sys/class/net/$iface" ]; then validate_iface "$iface"; fi
+    restore_radio "$iface"
+    echo '{"ok":true}'
+    ;;
+
+  status)
+    [ "$#" -eq 2 ] || usage
+    validate_iface "$iface"
+    printf '{"interface":"%s","monitor":%s,"active_monitor":%s,"awdl":%s}\n' \
+      "$iface" \
+      "$(ip link show "$MON" >/dev/null 2>&1 && echo true || echo false)" \
+      "$(ip link show "$ACTIVE_MON" >/dev/null 2>&1 && echo true || echo false)" \
+      "$(ip link show "$AWDL" >/dev/null 2>&1 && echo true || echo false)"
+    ;;
+  *) usage ;;
+esac

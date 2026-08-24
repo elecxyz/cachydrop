@@ -1,0 +1,13 @@
+runs/
+*.pcap
+*.pcapng
+receive.log
+*.log
+sslkeys.log
+.venv-opendrop/
+**/__pycache__/
+*.py[cod]
+owl/build/
+.env
+.env.*
+config

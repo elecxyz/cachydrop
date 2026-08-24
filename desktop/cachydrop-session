@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Unprivileged ten-minute receiver managed by cachydrop-receive@.service.
+set -euo pipefail
+
+iface=${1:-}
+[[ "$iface" =~ ^[a-zA-Z0-9_.:-]+$ ]] || { echo "invalid interface" >&2; exit 2; }
+
+HOME_DIR=${CACHYDROP_HOME:-$HOME}
+PROJECT=${CACHYDROP_PROJECT:-$HOME_DIR/cachydrop}
+OPENDROP=${CACHYDROP_OPENDROP:-$PROJECT/.venv-opendrop/bin/opendrop}
+TIDY=${CACHYDROP_TIDY:-$PROJECT/tools/airdrop-tidy}
+NOTIFY=/usr/local/libexec/cachydrop/notify
+RECV_DIR=${CACHYDROP_RECV_DIR:-$HOME_DIR/Downloads}
+NAME=${CACHYDROP_NAME:-CachyDrop}
+HOST=${CACHYDROP_HOST:-cachydrop}
+WINDOW=${CACHYDROP_WINDOW:-600}
+RADIO=/usr/local/libexec/cachydrop/radio
+RUNDIR=/run/cachydrop
+STATE=$RUNDIR/state.json
+STATE_HOME=${XDG_STATE_HOME:-$HOME_DIR/.local/state}/cachydrop
+OUT=$STATE_HOME/runs/panel-$(date +%Y%m%d-%H%M%S)
+
+mkdir -p "$RUNDIR" "$OUT" "$RECV_DIR"
+ln -sfn "$OUT" "$STATE_HOME/current"
+
+write_state() {
+  local state=$1 expires=${2:-0} detail=${3:-}
+  python - "$STATE" "$state" "$iface" "$expires" "$detail" <<'PY'
+import json, os, sys, time
+path, state, interface, expires, detail = sys.argv[1:]
+payload = {
+    "state": state,
+    "interface": interface,
+    "expires_at": int(expires),
+    "remaining": max(0, int(expires) - int(time.time())) if int(expires) else 0,
+    "detail": detail,
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(payload, f, separators=(",", ":"))
+    f.write("\n")
+os.replace(tmp, path)
+PY
+}
+
+OD_PID=""
+FINAL_STATE=ready
+FINAL_DETAIL=""
+CLEANED=0
+
+cleanup() {
+  [ "$CLEANED" -eq 1 ] && return 0
+  CLEANED=1
+  trap - EXIT INT TERM
+  write_state stopping 0 "Restoring the AirDrop adapter"
+  if [ -n "$OD_PID" ]; then
+    kill -TERM -- "-$OD_PID" 2>/dev/null || kill -TERM "$OD_PID" 2>/dev/null || true
+    for _ in $(seq 1 30); do kill -0 "$OD_PID" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL -- "-$OD_PID" 2>/dev/null || true
+  fi
+  [ -x "$TIDY" ] && AIRDROP_TIDY_SETTLE=0 "$TIDY" "$RECV_DIR" >> "$OUT/tidy.log" 2>&1 || true
+  sudo -n "$RADIO" down "$iface" >> "$OUT/radio.log" 2>&1 || true
+  if [ ! -d "/sys/class/net/$iface" ]; then
+    write_state absent 0 "Connect the MT7601U AirDrop adapter"
+  elif [ "$FINAL_STATE" = error ]; then
+    write_state error 0 "$FINAL_DETAIL"
+  else
+    write_state ready 0 "USB AirDrop adapter connected"
+  fi
+}
+trap cleanup EXIT
+trap 'FINAL_STATE=ready; exit 130' INT TERM
+
+fail() {
+  FINAL_STATE=error
+  FINAL_DETAIL=$1
+  echo "$1" >&2
+  exit 1
+}
+
+[ -x "$OPENDROP" ] || fail "OpenDrop is not installed"
+write_state starting 0 "Preparing channel 6"
+sudo -n "$RADIO" up "$iface" > "$OUT/radio.log" 2>&1 || fail "Could not prepare the MT7601U radio"
+write_state starting 0 "Starting the AWDL link"
+sudo -n "$RADIO" owl-start "$iface" >> "$OUT/radio.log" 2>&1 || fail "OWL could not create the AWDL link"
+
+# OWL creates awdl0 before IPv6 Duplicate Address Detection has necessarily
+# completed. Starting zeroconf in that interval makes its scoped link-local
+# bind fail with EADDRNOTAVAIL; it falls back to wildcard sockets and logs
+# re-announcements that never leave awdl0. Wait for a non-tentative address,
+# then give multicast membership one extra beat to settle.
+write_state starting 0 "Waiting for the AWDL address"
+address_ready=0
+for _ in $(seq 1 100); do
+  address_line=$(ip -6 -o addr show dev awdl0 scope link 2>/dev/null | head -1 || true)
+  if [ -n "$address_line" ] && [[ "$address_line" != *tentative* ]] && [[ "$address_line" != *dadfailed* ]]; then
+    address_ready=1
+    break
+  fi
+  sleep 0.1
+done
+[ "$address_ready" -eq 1 ] || fail "AWDL did not acquire a usable IPv6 address"
+sleep 1
+
+: > "$OUT/receive.log"
+(
+  cd "$RECV_DIR" || exit 1
+  exec setsid env \
+    PYTHONUNBUFFERED=1 \
+    AIRDROP_RECEIVED="$NOTIFY" \
+    CACHYDROP_TIDY="$TIDY" \
+    "$OPENDROP" -n "$NAME" -H "$HOST" -d -i awdl0 receive
+) > "$OUT/receive.log" 2>&1 &
+OD_PID=$!
+
+ready=0
+for _ in $(seq 1 300); do
+  if grep -q 'Starting HTTPS server' "$OUT/receive.log" 2>/dev/null; then ready=1; break; fi
+  kill -0 "$OD_PID" 2>/dev/null || break
+  sleep 0.1
+done
+[ "$ready" -eq 1 ] || fail "OpenDrop did not become ready"
+
+expires=$(( $(date +%s) + WINDOW ))
+write_state receiving "$expires" "Visible to nearby iPhones"
+
+while [ "$(date +%s)" -lt "$expires" ]; do
+  kill -0 "$OD_PID" 2>/dev/null || fail "OpenDrop stopped unexpectedly"
+  sleep 1
+done
+
+FINAL_STATE=ready
+exit 0

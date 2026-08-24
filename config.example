@@ -1,0 +1,23 @@
+# Name shown in the iPhone AirDrop sheet
+AIRDROP_NAME="CachyDrop"
+
+# Wireless regulatory domain. Replace 00 with your ISO 3166-1 alpha-2 country
+# code. 00 is Linux's conservative world domain, not a country code.
+REG="00"
+
+# Receive window and destination
+RECV_TIME="900"
+RECV_DIR="$HOME/Downloads"
+
+# The active-monitor pair is required for hardware ACKs. Leave enabled unless
+# diagnosing a driver that refuses creation of the active monitor interface.
+ACTIVE="1"
+
+# Dedicated AWDL radio. With a second adapter carrying the default route,
+# CachyDrop leaves that uplink and NetworkManager running.
+IFACE="wlan1"
+CHAN="6"
+
+# MT7601U cannot actually hop while its active/monitor pair is running.  Only
+# advertise the peer's slots that overlap the fixed channel.
+STRATEGY="intersect"

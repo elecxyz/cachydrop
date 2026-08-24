@@ -1,0 +1,29 @@
+[Unit]
+Description=CachyDrop ten-minute AirDrop receiver on %I
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device NetworkManager.service
+ConditionPathExists=/sys/class/net/%i
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+Environment=HOME=@HOME@
+Environment=XDG_STATE_HOME=@HOME@/.local/state
+Environment=CACHYDROP_HOME=@HOME@
+Environment=CACHYDROP_PROJECT=@PROJECT@
+Environment=CACHYDROP_RECV_DIR=@HOME@/Downloads
+Environment=CACHYDROP_WINDOW=600
+Environment=CACHYDROP_NAME=CachyDrop
+ExecStart=/usr/local/libexec/cachydrop/session %i
+ExecStopPost=-/usr/bin/sudo -n /usr/local/libexec/cachydrop/radio down %i
+KillMode=control-group
+TimeoutStopSec=20
+SuccessExitStatus=130
+Restart=no
+RuntimeDirectory=cachydrop
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

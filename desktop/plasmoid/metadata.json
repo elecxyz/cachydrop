@@ -1,0 +1,15 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Authors": [{"Name": "CachyDrop"}],
+    "Category": "System Information",
+    "Description": "Control the dedicated CachyDrop USB AirDrop receiver",
+    "EnabledByDefault": true,
+    "Icon": "network-wireless-hotspot",
+    "Id": "org.cachydrop.airdrop",
+    "License": "MIT",
+    "Name": "AirDrop",
+    "Version": "1.0.0"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

@@ -1,0 +1,2 @@
+# Treat this exact MT7601U as a physical AirDrop appliance.
+ACTION=="add", SUBSYSTEM=="net", ATTR{type}=="1", ENV{ID_NET_DRIVER}=="mt7601u", ENV{ID_VENDOR_ID}=="148f", ENV{ID_MODEL_ID}=="7601", TAG+="systemd", ENV{SYSTEMD_WANTS}+="cachydrop-receive@%k.service"

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT=$(readlink -f "${BASH_SOURCE[0]}")
+ROOT=$(cd "$(dirname "$SCRIPT")/.." && pwd)
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/cachydrop/config"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/cachydrop"
+
+[ -r "$CONFIG" ] && . "$CONFIG"
+
+detect_iface() {
+  if [ -n "${IFACE:-}" ]; then
+    printf '%s\n' "$IFACE"
+    return
+  fi
+  local path
+  for path in /sys/class/net/*/phy80211; do
+    [ -e "$path" ] || continue
+    basename "$(dirname "$path")"
+    return
+  done
+  return 1
+}
+
+detect_uplink() {
+  ip route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+}
+
+doctor() {
+  local iface uplink phy driver phy_info active="no" injection="unknown"
+  iface=$(detect_iface 2>/dev/null || true)
+  uplink=$(detect_uplink 2>/dev/null || true)
+  printf 'CachyDrop diagnostics\n\n'
+  printf 'OS:        %s\n' "$(. /etc/os-release; printf '%s' "$PRETTY_NAME")"
+  printf 'Kernel:    %s\n' "$(uname -r)"
+  printf 'Wi-Fi:     %s\n' "${iface:-not found}"
+  printf 'Uplink:    %s\n' "${uplink:-not found}"
+  if [ -n "$iface" ]; then
+    phy=$(basename "$(readlink -f "/sys/class/net/$iface/phy80211")")
+    driver=$(basename "$(readlink -f "/sys/class/net/$iface/device/driver")")
+    phy_info=$(iw phy "$phy" info 2>/dev/null || true)
+    grep -q 'active monitor' <<< "$phy_info" && active="yes"
+    grep -qE '^[[:space:]]+\* monitor$' <<< "$phy_info" && injection="monitor mode advertised"
+    printf 'Driver:    %s\n' "$driver"
+    printf 'PHY:       %s\n' "$phy"
+  fi
+  printf 'Monitor:   %s\n' "$injection"
+  printf 'ACK mode:  %s\n' "$active"
+  printf 'OWL:       %s\n' "$([ -x "$ROOT/owl/build/daemon/owl" ] && echo built || echo missing)"
+  printf 'OpenDrop:  %s\n' "$([ -x "$ROOT/.venv-opendrop/bin/opendrop" ] && echo installed || echo missing)"
+  printf 'tcpdump:   %s\n' "$([ -x /usr/bin/tcpdump ] && echo installed || echo missing)"
+  printf 'Bluetooth: %s\n' "$(bluetoothctl show >/dev/null 2>&1 && echo available || echo unavailable)"
+  printf '\n'
+  if [ "$active" != yes ]; then
+    printf 'Warning: this driver does not advertise active-monitor ACK support.\n'
+    printf 'Discovery may work, but reliable transfers require the live radio test.\n'
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage: cachydrop <command> [args]
+
+  receive            receive from an iPhone for five minutes
+  start              start the panel receiver for ten minutes
+  stop               stop the panel receiver and restore the USB adapter
+  toggle             toggle the panel receiver
+  status [--json]    report panel/adapter state as JSON
+  send FILE          send FILE to an iPhone
+  find               discover nearby AirDrop devices
+  doctor             inspect Wi-Fi/Bluetooth and build readiness
+  setup              install/build the local CachyOS stack
+
+Before receive: on iPhone select AirDrop > Everyone for 10 Minutes, open the
+share sheet, and leave it open. The Wi-Fi connection is temporarily interrupted
+and restored automatically when the command exits.
+EOF
+}
+
+command=${1:-}
+case "$command" in
+  start|stop|toggle|status)
+    CONTROL=/usr/local/bin/cachydrop-control
+    [ -x "$CONTROL" ] || CONTROL="$ROOT/desktop/cachydrop-control"
+    exec "$CONTROL" "$command" "${@:2}"
+    ;;
+  doctor)
+    doctor
+    ;;
+  setup)
+    exec "$ROOT/scripts/setup.sh"
+    ;;
+  receive|find)
+    iface=$(detect_iface) || { echo "No Wi-Fi interface found" >&2; exit 1; }
+    uplink=$(detect_uplink || true)
+    [ "$uplink" = "$iface" ] && uplink=""
+    mkdir -p "$STATE"
+    exec env \
+      IFACE="$iface" REG="${REG:-00}" CHAN="${CHAN:-}" ACTIVE="${ACTIVE:-1}" \
+      PRESERVE_UPLINK="$uplink" \
+      AIRDROP_NAME="${AIRDROP_NAME:-CachyDrop}" \
+      RECV_DIR="${RECV_DIR:-$HOME/Downloads}" RECV_TIME="${RECV_TIME:-300}" \
+      OWL_DIR="$ROOT/owl" OPENDROP="$ROOT/.venv-opendrop/bin/opendrop" \
+      OUT_DIR="$STATE/runs" "$ROOT/airdrop.sh" "$command"
+    ;;
+  send)
+    [ "$#" -eq 2 ] || { usage >&2; exit 2; }
+    iface=$(detect_iface) || { echo "No Wi-Fi interface found" >&2; exit 1; }
+    uplink=$(detect_uplink || true)
+    [ "$uplink" = "$iface" ] && uplink=""
+    file=$(readlink -f "$2")
+    mkdir -p "$STATE"
+    exec env \
+      IFACE="$iface" REG="${REG:-00}" CHAN="${CHAN:-}" ACTIVE="${ACTIVE:-1}" \
+      PRESERVE_UPLINK="$uplink" \
+      AIRDROP_NAME="${AIRDROP_NAME:-CachyDrop}" \
+      OWL_DIR="$ROOT/owl" OPENDROP="$ROOT/.venv-opendrop/bin/opendrop" \
+      OUT_DIR="$STATE/runs" "$ROOT/airdrop.sh" send "$file"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

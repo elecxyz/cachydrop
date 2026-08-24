@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Unprivileged controller and JSON status interface for the Plasma widget."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+STATE = Path("/run/cachydrop/state.json")
+UNIT_RE = re.compile(r"^cachydrop-receive@[A-Za-z0-9_.:-]+\.service$")
+
+
+def usb_ids(netdev: Path) -> str | None:
+    try:
+        node = netdev.joinpath("device").resolve()
+    except OSError:
+        return None
+    for parent in (node, *node.parents):
+        vendor, product = parent / "idVendor", parent / "idProduct"
+        if vendor.is_file() and product.is_file():
+            return f"{vendor.read_text().strip()}:{product.read_text().strip()}"
+    return None
+
+
+def adapter() -> str | None:
+    for netdev in sorted(Path("/sys/class/net").iterdir()):
+        try:
+            # Monitor vifs share the USB parent and driver with wlan1, but use
+            # ARPHRD_IEEE80211_RADIOTAP (803), not the managed vif's ETHER (1).
+            if netdev.joinpath("type").read_text().strip() != "1":
+                continue
+        except OSError:
+            continue
+        try:
+            driver = netdev.joinpath("device/driver").resolve().name
+        except OSError:
+            continue
+        if driver == "mt7601u" and usb_ids(netdev) == "148f:7601":
+            return netdev.name
+    return None
+
+
+def unit_for(iface: str) -> str:
+    unit = f"cachydrop-receive@{iface}.service"
+    if not UNIT_RE.fullmatch(unit):
+        raise ValueError("unsafe interface name")
+    return unit
+
+
+def active(unit: str) -> bool:
+    return subprocess.run(
+        ["systemctl", "is-active", "--quiet", unit], check=False
+    ).returncode == 0
+
+
+def read_state() -> dict:
+    try:
+        data = json.loads(STATE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def status() -> dict:
+    iface = adapter()
+    if iface is None:
+        return {
+            "state": "absent", "interface": None, "expires_at": 0,
+            "remaining": 0, "detail": "Connect the MT7601U AirDrop adapter",
+        }
+    unit = unit_for(iface)
+    saved = read_state()
+    if active(unit):
+        state = saved.get("state", "starting") if saved.get("interface") == iface else "starting"
+        expires = int(saved.get("expires_at", 0) or 0)
+        detail = str(saved.get("detail", "Preparing AirDrop"))
+        return {
+            "state": state,
+            "interface": iface,
+            "expires_at": expires,
+            "remaining": max(0, expires - int(time.time())) if expires else 0,
+            "detail": detail,
+        }
+    if saved.get("interface") == iface and saved.get("state") == "error":
+        return {
+            "state": "error", "interface": iface, "expires_at": 0,
+            "remaining": 0, "detail": str(saved.get("detail", "AirDrop failed")),
+        }
+    return {
+        "state": "ready", "interface": iface, "expires_at": 0,
+        "remaining": 0, "detail": "USB AirDrop adapter connected",
+    }
+
+
+def manage(verb: str, iface: str) -> int:
+    unit = unit_for(iface)
+    return subprocess.run(
+        ["systemctl", verb, "--no-block", unit], check=False
+    ).returncode
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    command = args[0] if args else "status"
+    current = status()
+    iface = current["interface"]
+    if command in {"status", "--json"}:
+        print(json.dumps(current, separators=(",", ":")))
+        return 0
+    if command == "start":
+        if iface is None:
+            print(json.dumps(current, separators=(",", ":")))
+            return 3
+        return manage("start", iface)
+    if command == "stop":
+        if iface is None:
+            return 0
+        return manage("stop", iface)
+    if command == "toggle":
+        if iface is None:
+            return 3
+        return manage("stop" if current["state"] in {"starting", "receiving", "stopping"} else "start", iface)
+    print("usage: cachydrop-control {status|start|stop|toggle}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
